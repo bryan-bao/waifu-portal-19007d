@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- waifu-portal-v3 -->
+<!-- waifu-portal-v5 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -187,10 +187,16 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
       const rawFetch = window.fetch.bind(window);
       window.__WAIFU_RAW_FETCH__ = rawFetch;
       window.fetch = function(input, init) {
-        if (typeof input === 'string' && input.startsWith('/')) {
-          const headers = new window.Headers((init && init.headers) || {});
-          if (tok && !headers.has('x-waifu-token')) headers.set('x-waifu-token', tok);
-          return rawFetch(window.__WAIFU_BASE__ + input, Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers }));
+        if (typeof input === 'string') {
+          const curBase = String(window.__WAIFU_BASE__ || '').replace(/\/+$/, '');
+          const isRel = input.startsWith('/');
+          const isCurBase = Boolean(curBase && input.startsWith(curBase + '/'));
+          if (isRel || isCurBase) {
+            const headers = new window.Headers((init && init.headers) || {});
+            if (tok && !headers.has('x-waifu-token')) headers.set('x-waifu-token', tok);
+            const url = isRel ? (curBase + input) : input;
+            return rawFetch(url, Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers }));
+          }
         }
         return rawFetch(input, init);
       };
@@ -205,48 +211,108 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
           return new RawES(u, cfg);
         };
         WrappedES.prototype = RawES.prototype;
+        WrappedES.CONNECTING = RawES.CONNECTING ?? 0;
+        WrappedES.OPEN = RawES.OPEN ?? 1;
+        WrappedES.CLOSED = RawES.CLOSED ?? 2;
         window.EventSource = WrappedES;
       }
     }).toString() + ')(' + JSON.stringify(baseUrl) + ',' + JSON.stringify(secret) + ',' + JSON.stringify(virtualSearch) + ');';
   }
 
-  function resolveAssetUrl(rawAttr, baseOrigin, pagePath, secret) {
+  function normalizeAssetPath(rawAttr, pagePath) {
     const s = String(rawAttr || '').trim();
-    if (!s || /^(data:|blob:|javascript:|mailto:|#)/i.test(s)) return s;
+    if (!s || /^(data:|blob:|javascript:|mailto:|#)/i.test(s)) return '';
     try {
-      const u = new URL(s, baseOrigin.replace(/\/+$/, '') + (pagePath.startsWith('/') ? pagePath : '/' + pagePath));
-      if (u.origin === new URL(baseOrigin).origin && secret && !u.searchParams.has('t')) {
-        u.searchParams.set('t', secret);
-      }
-      return u.toString();
+      const u = new URL(s, 'https://waifu.local' + (pagePath.startsWith('/') ? pagePath : '/' + pagePath));
+      return u.pathname;
     } catch (_) {
-      return s;
+      return '';
     }
   }
 
-  let mountedInPlace = false;
-  let frameBlobUrl = '';
-  let lastFrameRelUrl = '';
-
-  async function mountWorkbenchInPlace(tunnelBase, secret, initLane) {
-    if (mountedInPlace) return true;
-    const base = tunnelBase.replace(/\/+$/, '');
-    const ac = new AbortController();
-    const tm = setTimeout(() => ac.abort(), 9000);
-    let homeHtml = '';
+  async function fetchBundleOrFallback(curBase, page, fallbackPath, secret, rawFetch, timeoutMs = 15000) {
+    const base = curBase.replace(/\/+$/, '');
+    // 优先单次请求打包拉回整套 HTML + CSS + JS（18 次 5G 往返压成 1 次 gzip 请求，且彻底杜绝外部 <script src> / blob: 被微信 XWeb 拦截）
     try {
-      const r = await fetch(base + '/', {
+      const ac = new AbortController();
+      const tm = setTimeout(() => ac.abort(), timeoutMs);
+      try {
+        const br = await rawFetch(base + '/api/frame-bundle?page=' + encodeURIComponent(page) + '&_=' + Date.now(), {
+          mode: 'cors',
+          credentials: 'omit',
+          cache: 'no-store',
+          headers: { 'x-waifu-token': secret },
+          signal: ac.signal,
+        });
+        if (br.ok) {
+          const bj = await br.json();
+          if (bj && bj.ok && bj.html) return { html: bj.html, assets: bj.assets || {} };
+        }
+      } finally {
+        clearTimeout(tm);
+      }
+    } catch (_) { /* 兼容尚未升级 /api/frame-bundle 的旧进程：回退并行拉取文本注入 */ }
+
+    const ac2 = new AbortController();
+    const tm2 = setTimeout(() => ac2.abort(), timeoutMs);
+    let html = '';
+    try {
+      const hr = await rawFetch(base + fallbackPath, {
         mode: 'cors',
         credentials: 'omit',
         cache: 'no-store',
         headers: { 'x-waifu-token': secret },
-        signal: ac.signal,
+        signal: ac2.signal,
       });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      homeHtml = await r.text();
+      if (!hr.ok) throw new Error('HTTP ' + hr.status);
+      html = await hr.text();
     } finally {
-      clearTimeout(tm);
+      clearTimeout(tm2);
     }
+    const qIdx = fallbackPath.indexOf('?');
+    const pathname = qIdx >= 0 ? fallbackPath.slice(0, qIdx) : fallbackPath;
+    const tmpDoc = new DOMParser().parseFromString(html, 'text/html');
+    const needPaths = new Set();
+    for (const link of [...tmpDoc.querySelectorAll('link[rel="stylesheet"][href]')]) {
+      const p = normalizeAssetPath(link.getAttribute('href'), pathname);
+      if (p) needPaths.add(p);
+    }
+    for (const sc of [...tmpDoc.querySelectorAll('script[src]')]) {
+      const p = normalizeAssetPath(sc.getAttribute('src'), pathname);
+      if (p) needPaths.add(p);
+    }
+    const assets = {};
+    await Promise.all([...needPaths].map(async p => {
+      const ar = await rawFetch(base + p, {
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { 'x-waifu-token': secret },
+      });
+      if (!ar.ok) throw new Error('加载组件失败 ' + p + ' (HTTP ' + ar.status + ')');
+      assets[p] = await ar.text();
+    }));
+    return { html, assets };
+  }
+
+  function createCleanWorkFrame(oldFrame) {
+    const fresh = document.createElement('iframe');
+    fresh.id = 'work-frame';
+    fresh.title = (oldFrame && oldFrame.title) || '完整会话';
+    fresh.setAttribute('allow', (oldFrame && oldFrame.getAttribute('allow')) || 'clipboard-write; fullscreen');
+    if (oldFrame && oldFrame.parentNode) oldFrame.replaceWith(fresh);
+    return fresh;
+  }
+
+  let mountedInPlace = false;
+  let lastFrameRelUrl = '';
+  let frameMountSeq = 0;
+
+  async function mountWorkbenchInPlace(tunnelBase, secret, initLane) {
+    if (mountedInPlace) return true;
+    const base = tunnelBase.replace(/\/+$/, '');
+    const bundle = await fetchBundleOrFallback(base, 'home', '/', secret, fetch, 12000);
+    const homeHtml = bundle.html;
     if (!homeHtml || !homeHtml.includes('mobile-home.js')) {
       throw new Error('未获取到有效工作台页面');
     }
@@ -257,7 +323,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     put('waifu.portal.url', location.origin + location.pathname);
     if (initLane) put('waifu.mobile-lane', initLane);
 
-    // 1. 在顶层 window 安装跨域 API / SSE 透明桥接与子会话同源 Blob 挂载器
+    // 1. 在顶层 window 安装跨域 API / SSE 透明桥接与零 blob: / 零外链同源子帧挂载器
     (new Function(bridgeInitSource(base, secret, initLane ? ('?lane=' + encodeURIComponent(initLane)) : '')))();
 
     window.__WAIFU_SET_BASE__ = nextBase => {
@@ -267,50 +333,103 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
         const fw = document.getElementById('work-frame')?.contentWindow;
         if (fw) {
           fw.__WAIFU_BASE__ = clean;
-          fw.waifu?.mobileSync?.(true);
+          if (typeof fw.waifu?.mobileReconnect === 'function') fw.waifu.mobileReconnect();
+          else fw.waifu?.mobileSync?.(true);
+          if (typeof fw.__WAIFU_RECONNECT__ === 'function') fw.__WAIFU_RECONNECT__();
         }
       } catch (_) {}
     };
 
+    window.__WAIFU_UNMOUNT_FRAME__ = (iframeEl) => {
+      frameMountSeq += 1;
+      createCleanWorkFrame(iframeEl || document.getElementById('work-frame'));
+    };
+
     window.__WAIFU_MOUNT_FRAME__ = async (iframeEl, relUrl) => {
+      const myMount = ++frameMountSeq;
       lastFrameRelUrl = relUrl;
       const curBase = window.__WAIFU_BASE__;
       const rawFetch = window.__WAIFU_RAW_FETCH__ || fetch;
       const qIdx = relUrl.indexOf('?');
       const pathname = qIdx >= 0 ? relUrl.slice(0, qIdx) : relUrl;
       const vSearch = qIdx >= 0 ? relUrl.slice(qIdx) : '';
-      const r = await rawFetch(curBase + pathname + vSearch, {
-        mode: 'cors',
-        credentials: 'omit',
-        cache: 'no-store',
-        headers: { 'x-waifu-token': secret },
-      });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const htmlText = await r.text();
-      const doc = new DOMParser().parseFromString(htmlText, 'text/html');
-      for (const link of [...doc.querySelectorAll('link[href]')]) {
-        const rel = (link.getAttribute('rel') || '').toLowerCase();
-        if (rel === 'manifest' || rel === 'apple-touch-icon') { link.remove(); continue; }
-        link.setAttribute('href', resolveAssetUrl(link.getAttribute('href'), curBase, pathname, secret));
+      const pageKind = pathname === '/terminal' ? 'terminal' : 'work';
+
+      // 新建无 src 属性的纯净同源 iframe：彻底绕开安卓微信 XWeb 对 blob: 子帧导航的拦截，也无 about:blank 异步冲刷竞态
+      const frame = createCleanWorkFrame(iframeEl || document.getElementById('work-frame'));
+      const curTheme = document.documentElement.dataset.theme || 'soft';
+      const isDark = ['deep', 'mecha'].includes(curTheme);
+      const idoc = frame.contentDocument;
+      idoc.open();
+      idoc.write('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body style="margin:0;display:flex;align-items:center;justify-content:center;height:100vh;background:' + (isDark ? '#0d0f16' : '#f7f5f1') + ';color:' + (isDark ? '#8b93a7' : '#736b61') + ';font:14px/1.6 sans-serif">正在同步会话界面…</body></html>');
+      idoc.close();
+
+      let fb;
+      try {
+        fb = await fetchBundleOrFallback(curBase, pageKind, pathname + vSearch, secret, rawFetch, 18000);
+      } catch (err) {
+        if (myMount === frameMountSeq && frame.contentDocument?.body) {
+          frame.contentDocument.body.textContent = '会话界面加载未完成（' + (err && err.message ? err.message : '网络波动') + '），请点右上角 ↻ 重试';
+        }
+        throw err;
       }
-      for (const sc of [...doc.querySelectorAll('script[src]')]) {
-        sc.setAttribute('src', resolveAssetUrl(sc.getAttribute('src'), curBase, pathname, secret));
+      if (myMount !== frameMountSeq || !frame.isConnected) return;
+
+      const parsed = new DOMParser().parseFromString(fb.html, 'text/html');
+      const cssTexts = [];
+      for (const node of [...parsed.head.children, ...parsed.body.querySelectorAll('style,link[rel="stylesheet"]')]) {
+        const tag = node.tagName.toLowerCase();
+        if (tag === 'link' && (node.getAttribute('rel') || '').toLowerCase() === 'stylesheet') {
+          const p = normalizeAssetPath(node.getAttribute('href'), pathname);
+          if (p && fb.assets[p] !== undefined) cssTexts.push(fb.assets[p]);
+        } else if (tag === 'style' && node.textContent) {
+          cssTexts.push(node.textContent);
+        }
       }
-      const inject = doc.createElement('script');
-      inject.textContent = bridgeInitSource(curBase, secret, vSearch);
-      doc.head.insertBefore(inject, doc.head.firstChild);
-      const blob = new Blob(['<!DOCTYPE html>\n' + doc.documentElement.outerHTML], { type: 'text/html;charset=utf-8' });
-      const prevBlob = frameBlobUrl;
-      frameBlobUrl = URL.createObjectURL(blob);
-      iframeEl.src = frameBlobUrl;
-      if (prevBlob) setTimeout(() => { try { URL.revokeObjectURL(prevBlob); } catch (_) {} }, 5000);
+
+      const jsItems = [];
+      for (const sc of [...parsed.head.querySelectorAll('script'), ...parsed.body.querySelectorAll('script')]) {
+        const rawSrc = sc.getAttribute('src');
+        if (rawSrc) {
+          const p = normalizeAssetPath(rawSrc, pathname);
+          if (p && fb.assets[p] !== undefined) jsItems.push({ label: p, code: fb.assets[p] });
+        } else if (sc.textContent && sc.textContent.trim()) {
+          jsItems.push({ label: 'inline', code: sc.textContent });
+        }
+        sc.remove();
+      }
+      for (const lnk of [...parsed.querySelectorAll('link')]) lnk.remove();
+
+      const fdoc = frame.contentDocument;
+      for (const attr of [...parsed.documentElement.attributes]) {
+        fdoc.documentElement.setAttribute(attr.name, attr.value);
+      }
+      fdoc.body.removeAttribute('style');
+      for (const css of cssTexts) {
+        const st = fdoc.createElement('style');
+        st.textContent = css;
+        fdoc.head.appendChild(st);
+      }
+      fdoc.body.innerHTML = parsed.body.innerHTML;
+
+      const bridgeSc = fdoc.createElement('script');
+      bridgeSc.textContent = bridgeInitSource(curBase, secret, vSearch);
+      fdoc.head.appendChild(bridgeSc);
+
+      for (const item of jsItems) {
+        if (myMount !== frameMountSeq || !frame.isConnected) return;
+        const s = fdoc.createElement('script');
+        s.textContent = item.code;
+        fdoc.body.appendChild(s);
+      }
+      try { frame.dispatchEvent(new Event('load')); } catch (_) {}
     };
 
     window.__WAIFU_RELOAD_FRAME__ = async (iframeEl) => {
       if (lastFrameRelUrl) await window.__WAIFU_MOUNT_FRAME__(iframeEl, lastFrameRelUrl);
     };
 
-    // 2. 解析并原地替换顶层 DOM（不跳转域名，微信全程停留在 github.io 白名单域名内）
+    // 2. 解析并原地替换顶层 DOM（全部 CSS/JS 均走内联文本注入，不发任何 *.trycloudflare.com 外链标签）
     const doc = new DOMParser().parseFromString(homeHtml, 'text/html');
     mountedInPlace = true;
     clearTimeout(timer);
@@ -319,45 +438,42 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     }
     document.title = doc.title || 'WaifuCode · 手机工作台';
 
-    const styleLoads = [];
-    for (const link of [...doc.head.querySelectorAll('link[rel="stylesheet"][href]')]) {
-      const l = document.createElement('link');
-      l.rel = 'stylesheet';
-      l.href = resolveAssetUrl(link.getAttribute('href'), base, '/', secret);
-      styleLoads.push(new Promise(res => { l.onload = res; l.onerror = res; setTimeout(res, 2500); }));
-      document.head.appendChild(l);
+    const homeCss = [];
+    for (const node of [...doc.head.children]) {
+      const tag = node.tagName.toLowerCase();
+      if (tag === 'link' && (node.getAttribute('rel') || '').toLowerCase() === 'stylesheet') {
+        const p = normalizeAssetPath(node.getAttribute('href'), '/');
+        if (p && bundle.assets[p] !== undefined) homeCss.push(bundle.assets[p]);
+      } else if (tag === 'style' && node.textContent) {
+        homeCss.push(node.textContent);
+      }
     }
-    for (const st of [...doc.head.querySelectorAll('style')]) {
+    const homeJs = [];
+    for (const sc of [...doc.head.querySelectorAll('script'), ...doc.body.querySelectorAll('script')]) {
+      const rawSrc = sc.getAttribute('src');
+      if (rawSrc) {
+        const p = normalizeAssetPath(rawSrc, '/');
+        if (p && bundle.assets[p] !== undefined) homeJs.push(bundle.assets[p]);
+      } else if (sc.textContent && sc.textContent.trim()) {
+        homeJs.push(sc.textContent);
+      }
+      sc.remove();
+    }
+
+    for (const css of homeCss) {
       const s = document.createElement('style');
-      s.textContent = st.textContent;
+      s.textContent = css;
       document.head.appendChild(s);
     }
-    await Promise.all(styleLoads);
-
-    // 移除门户过渡页自己的旧内联样式，挂载真实手机工作台 DOM
     for (const oldSt of [...document.head.querySelectorAll('style')]) {
       if (oldSt.textContent.includes('.dot.err{background:var(--bad)')) oldSt.remove();
     }
     document.body.innerHTML = doc.body.innerHTML;
 
-    const allScripts = [...doc.head.querySelectorAll('script'), ...doc.body.querySelectorAll('script')];
-    // body.innerHTML 里的 script 标签不会自动执行，先清掉占位标签再按顺序动态加载执行
-    for (const dead of [...document.body.querySelectorAll('script')]) dead.remove();
-    for (const sc of allScripts) {
-      const rawSrc = sc.getAttribute('src');
-      if (rawSrc) {
-        const s = document.createElement('script');
-        s.src = resolveAssetUrl(rawSrc, base, '/', secret);
-        await new Promise((res, rej) => {
-          s.onload = res;
-          s.onerror = () => rej(new Error('脚本加载失败: ' + rawSrc));
-          document.body.appendChild(s);
-        });
-      } else if (sc.textContent && sc.textContent.trim()) {
-        const s = document.createElement('script');
-        s.textContent = sc.textContent;
-        document.body.appendChild(s);
-      }
+    for (const code of homeJs) {
+      const s = document.createElement('script');
+      s.textContent = code;
+      document.body.appendChild(s);
     }
     return true;
   }
@@ -377,6 +493,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
   }
 
   async function attempt(manual = false) {
+    if (mountedInPlace) return;
     if (!key) { askKey(); return; }
     if (activeAbort) {
       if (!manual) return;
@@ -455,7 +572,9 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     } finally {
       if (mySeq === runSeq) {
         activeAbort = null;
-        timer = setTimeout(() => attempt(false), 4000);
+        if (!mountedInPlace) {
+          timer = setTimeout(() => attempt(false), 4000);
+        }
       }
     }
   }
