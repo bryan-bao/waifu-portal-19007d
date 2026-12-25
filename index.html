@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- waifu-portal-v1 -->
+<!-- waifu-portal-v2 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -38,6 +38,9 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
   <div id="key-box" hidden>
     <input id="key-in" type="password" placeholder="粘贴手机连接口令" autocomplete="off">
     <div class="btns"><button id="key-save" class="primary" type="button">保存口令并连接</button></div>
+  </div>
+  <div id="go-box" class="btns" hidden>
+    <a id="go-direct" class="btn primary" href="#">直接进入工作台 →</a>
   </div>
   <div class="btns" id="act-box">
     <button id="retry" class="primary" type="button">立即检测</button>
@@ -80,33 +83,65 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     return JSON.parse(new TextDecoder().decode(plain));
   }
 
-  async function fetchFromApi() {
-    const r = await fetch('https://api.github.com/repos/' + OWNER + '/' + REPO + '/contents/beacon.json?ref=main&_=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error('api ' + r.status);
-    const j = await r.json();
+  function fetchJsonWithTimeout(url, ms, parseFn) {
+    const ac = new AbortController();
+    const tm = setTimeout(() => ac.abort(), ms);
+    const done = fetch(url, { cache: 'no-store', signal: ac.signal })
+      .then(async r => {
+        if (!r.ok) throw new Error('http ' + r.status);
+        return parseFn ? parseFn(await r.json()) : r.json();
+      })
+      .finally(() => clearTimeout(tm));
+    return { ac, done };
+  }
+  function parseApiContent(j) {
     if (!j || !j.content) throw new Error('no content');
     return JSON.parse(atob(String(j.content).replace(/\s+/g, '')));
   }
-  async function fetchDirect(url) {
-    const r = await fetch(url + (url.includes('?') ? '&' : '?') + '_=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error('http ' + r.status);
-    return r.json();
-  }
-  async function loadLatestBeacon() {
-    const tasks = [
-      fetchFromApi().catch(() => null),
-      fetchDirect('./beacon.json').catch(() => null),
-      fetchDirect('https://raw.githubusercontent.com/' + OWNER + '/' + REPO + '/main/beacon.json').catch(() => null),
-    ];
-    const list = (await Promise.all(tasks)).filter(x => x && x.ct && x.iv && x.salt);
-    if (!list.length) throw new Error('尚未读取到加密信标，请确认电脑已同步过一次固定入口');
+  async function loadLatestBeacon(preferApiFirst = false) {
+    const ts = Date.now();
+    // 国内手机 5G/Wi-Fi 无代理时：同源 ./beacon.json 约 0.3s 秒回，
+    // 而 api.github.com / raw.githubusercontent.com 常被丢包黑洞卡死 90s+。
+    // 因此绝不用无超时的 Promise.all：同源一拿到最多再给 api 350ms 抢鲜窗口即刻放行。
+    const pageReq = fetchJsonWithTimeout('./beacon.json?_=' + ts, 5000);
+    const apiReq = fetchJsonWithTimeout(
+      'https://api.github.com/repos/' + OWNER + '/' + REPO + '/contents/beacon.json?ref=main&_=' + ts,
+      preferApiFirst ? 3200 : 1600,
+      parseApiContent
+    );
+    const got = [];
+    const pPage = pageReq.done.then(x => { if (x && x.ct) got.push(x); return x; }).catch(() => null);
+    const pApi = apiReq.done.then(x => { if (x && x.ct) got.push(x); return x; }).catch(() => null);
+
+    if (preferApiFirst) {
+      await Promise.all([pPage, pApi]);
+    } else {
+      await Promise.race([
+        pApi.then(x => x ? pPage.catch(() => null) : pPage),
+        pPage.then(async x => {
+          if (x && x.ct) {
+            await Promise.race([pApi, new Promise(r => setTimeout(r, 350))]);
+            try { apiReq.ac.abort(); } catch (_) {}
+          } else {
+            await pApi;
+          }
+        }),
+      ]);
+    }
+    try { pageReq.ac.abort(); } catch (_) {}
+    try { apiReq.ac.abort(); } catch (_) {}
+
+    const list = got.filter(x => x && x.ct && x.iv && x.salt);
+    if (!list.length) throw new Error('暂未读取到加密信标，正在自动重试…');
     list.sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0));
     return list[0];
   }
 
-  async function pingUrl(base) {
+  async function pingUrl(base, parentSignal) {
     const ac = new AbortController();
-    const tm = setTimeout(() => ac.abort(), 4500);
+    const onAbort = () => { try { ac.abort(); } catch (_) {} };
+    if (parentSignal) parentSignal.addEventListener('abort', onAbort, { once: true });
+    const tm = setTimeout(() => ac.abort(), 6500);
     try {
       const r = await fetch(base.replace(/\/+$/, '') + '/api/ping?_=' + Date.now(), { mode: 'cors', cache: 'no-store', signal: ac.signal });
       if (!r.ok) return false;
@@ -116,16 +151,27 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
       return false;
     } finally {
       clearTimeout(tm);
+      if (parentSignal) parentSignal.removeEventListener('abort', onAbort);
     }
   }
 
-  let timer = 0, busy = false;
+  let timer = 0, runSeq = 0, activeAbort = null;
   function askKey(msg) {
     clearTimeout(timer);
+    if (activeAbort) { try { activeAbort.abort(); } catch (_) {} activeAbort = null; }
     $('dot').classList.add('err');
     $('st').textContent = msg || '首次在此设备打开，请输入连接口令';
-    $('sub').textContent = '也可以在电脑派活面板点「手机工作台」扫一次永久入口二维码，口令会自动记住在这台手机上。';
+    $('sub').textContent = '也可以在电脑派活面板点「手机」扫一次永久入口二维码，口令会自动记住在这台手机上。';
     $('key-box').hidden = false;
+    $('go-box').hidden = true;
+  }
+
+  function renderDirectBtn(tunnelUrl) {
+    if (!tunnelUrl) { $('go-box').hidden = true; return ''; }
+    const dest = tunnelUrl.replace(/\/+$/, '') + '/?t=' + encodeURIComponent(key) + (lane ? '&lane=' + encodeURIComponent(lane) : '');
+    $('go-direct').href = dest;
+    $('go-box').hidden = false;
+    return dest;
   }
 
   function renderLan(lanUrls) {
@@ -142,47 +188,75 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     $('lan-box').hidden = false;
   }
 
-  async function attempt() {
-    if (busy) return;
+  async function attempt(manual = false) {
     if (!key) { askKey(); return; }
-    busy = true;
+    if (activeAbort) {
+      if (!manual) return;
+      try { activeAbort.abort(); } catch (_) {}
+    }
+    const mySeq = ++runSeq;
+    const ac = new AbortController();
+    activeAbort = ac;
     clearTimeout(timer);
     $('key-box').hidden = true;
     $('dot').classList.remove('err');
+    if (manual) $('st').textContent = '正在重新读取最新加密通道…';
     try {
-      const beacon = await loadLatestBeacon();
+      let beacon = await loadLatestBeacon(false);
+      if (mySeq !== runSeq) return;
       let data;
       try {
         data = await decrypt(beacon, key);
       } catch (_) {
-        busy = false;
+        if (mySeq === runSeq) activeAbort = null;
         askKey('口令不匹配（可能电脑端重置过口令），请重新输入或扫码');
         return;
       }
       renderLan(data.lanUrls);
       const timeStr = data.at ? new Date(data.at).toLocaleString('zh-CN', { hour12: false }) : '未知';
       if (data.tunnelUrl) {
-        $('st').textContent = '正在连接电脑最新通道…';
-        $('sub').textContent = '最近信标时间：' + timeStr + ' · 确认在线后自动进入工作台';
-        if (await pingUrl(data.tunnelUrl)) {
+        const dest = renderDirectBtn(data.tunnelUrl);
+        $('st').textContent = '已读取到通道，正在确认电脑在线…';
+        $('sub').textContent = '最近同步：' + timeStr + ' · 自动探通即跳转，也可直接点下方按钮进入';
+        if (await pingUrl(data.tunnelUrl, ac.signal)) {
+          if (mySeq !== runSeq) return;
           $('st').textContent = '已连上电脑，正在进入工作台…';
-          const dest = data.tunnelUrl.replace(/\/+$/, '') + '/?t=' + encodeURIComponent(key) + (lane ? '&lane=' + encodeURIComponent(lane) : '');
           location.replace(dest);
           return;
         }
+        // 若 Pages CDN 缓存了上一版旧隧道（探活不通），补试一次 API 强刷最新信标
+        const fresh = await loadLatestBeacon(true).catch(() => null);
+        if (mySeq !== runSeq) return;
+        if (fresh && Number(fresh.seq) > Number(beacon.seq)) {
+          const freshData = await decrypt(fresh, key).catch(() => null);
+          if (freshData && freshData.tunnelUrl && freshData.tunnelUrl !== data.tunnelUrl) {
+            const dest2 = renderDirectBtn(freshData.tunnelUrl);
+            if (await pingUrl(freshData.tunnelUrl, ac.signal)) {
+              if (mySeq !== runSeq) return;
+              $('st').textContent = '已连上电脑新通道，正在进入工作台…';
+              location.replace(dest2);
+              return;
+            }
+          }
+        }
+      } else {
+        $('go-box').hidden = true;
       }
-      $('st').textContent = '等待电脑重连上线中（每 4 秒自动检测）…';
-      $('sub').textContent = '上次电脑同步时间：' + timeStr + '。电脑重启后会自动启动桌宠与新通道，连上后将自动跳转，无需人工操作。';
+      $('st').textContent = '等待电脑新通道就绪中（每 4 秒自动重连）…';
+      $('sub').textContent = '上次同步：' + timeStr + '。若手机与电脑在同一 Wi-Fi，也可直接点下方局域网直连。';
     } catch (err) {
+      if (mySeq !== runSeq) return;
       $('st').textContent = '正在等待网络或信标同步（每 4 秒自动重试）…';
       $('sub').textContent = err && err.message ? err.message : '连接暂不可用';
     } finally {
-      busy = false;
+      if (mySeq === runSeq) {
+        activeAbort = null;
+        timer = setTimeout(() => attempt(false), 4000);
+      }
     }
-    timer = setTimeout(attempt, 4000);
   }
 
-  $('retry').onclick = () => attempt();
+  $('retry').onclick = () => attempt(true);
   $('chg').onclick = () => { $('key-in').value = ''; askKey('请输入新的手机连接口令'); $('key-in').focus(); };
   $('key-save').onclick = () => {
     const v = $('key-in').value.trim();
