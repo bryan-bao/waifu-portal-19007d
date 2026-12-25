@@ -1,0 +1,198 @@
+<!doctype html>
+<!-- waifu-portal-v1 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0d0f16">
+<link rel="manifest" href="./manifest.webmanifest">
+<title>小依 · 远程重连入口</title>
+<style>
+:root{--bg:#f7f5f1;--card:#fff;--line:#ddd7cd;--fg:#24211d;--dim:#736b61;--acc:#a7422b;--ok:#2d6a4f;--bad:#b13737}
+@media(prefers-color-scheme:dark){:root{--bg:#0d0f16;--card:#161a24;--line:#272e3f;--fg:#e6e8f0;--dim:#8b93a7;--acc:#5eead4;--ok:#34d399;--bad:#f87171}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--bg);color:var(--fg);font:15px/1.65 "Microsoft YaHei","PingFang SC",-apple-system,sans-serif}
+.card{width:min(100%,440px);background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px 22px;box-shadow:0 10px 30px rgba(0,0,0,.08)}
+.head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--acc);animation:pulse 1.6s ease-in-out infinite;flex:none}
+.dot.err{background:var(--bad);animation:none}
+@keyframes pulse{50%{opacity:.3}}
+h1{font-size:18px;margin:0}
+p{margin:8px 0;color:var(--dim);font-size:13.5px;overflow-wrap:anywhere}
+.status{color:var(--fg);font-weight:500;font-size:14.5px;margin:12px 0 6px}
+input{width:100%;min-height:44px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit;font-size:16px;margin-top:8px}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+button,a.btn{flex:1 1 120px;min-height:44px;border-radius:11px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit;font-weight:600;cursor:pointer;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;padding:8px 14px}
+button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:var(--acc)}
+.lan{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="head"><span class="dot" id="dot"></span><h1>小依 · 永久远程入口</h1></div>
+  <p class="status" id="st">正在读取最新加密通道…</p>
+  <p id="sub">电脑重启或重连网络后，此入口会自动寻址并进入手机工作台，无需回电脑重扫二维码。</p>
+  <div id="key-box" hidden>
+    <input id="key-in" type="password" placeholder="粘贴手机连接口令" autocomplete="off">
+    <div class="btns"><button id="key-save" class="primary" type="button">保存口令并连接</button></div>
+  </div>
+  <div class="btns" id="act-box">
+    <button id="retry" class="primary" type="button">立即检测</button>
+    <button id="chg" type="button">更换口令</button>
+  </div>
+  <div id="lan-box" class="lan" hidden>
+    <p style="margin:0 0 8px">同一 Wi-Fi 局域网直连备选：</p>
+    <div class="btns" id="lan-btns"></div>
+  </div>
+</main>
+<script>
+(() => {
+  const OWNER = "bryan-bao";
+  const REPO = "waifu-portal-19007d";
+  const $ = id => document.getElementById(id);
+  const get = k => { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } };
+  const put = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const searchParams = new URLSearchParams(location.search);
+  let key = hashParams.get('k') || searchParams.get('k') || get('waifu.portal.key');
+  const lane = hashParams.get('lane') || searchParams.get('lane') || '';
+  if (hashParams.get('k') || searchParams.get('k')) {
+    put('waifu.portal.key', key);
+    history.replaceState(null, '', location.pathname + (lane ? '#lane=' + encodeURIComponent(lane) : ''));
+  }
+
+  const b64ToBytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  async function decrypt(beacon, secret) {
+    const enc = new TextEncoder();
+    const baseKey = await crypto.subtle.importKey('raw', enc.encode(secret), 'PBKDF2', false, ['deriveKey']);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: b64ToBytes(beacon.salt), iterations: 100000, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt']
+    );
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBytes(beacon.iv) }, aesKey, b64ToBytes(beacon.ct));
+    return JSON.parse(new TextDecoder().decode(plain));
+  }
+
+  async function fetchFromApi() {
+    const r = await fetch('https://api.github.com/repos/' + OWNER + '/' + REPO + '/contents/beacon.json?ref=main&_=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error('api ' + r.status);
+    const j = await r.json();
+    if (!j || !j.content) throw new Error('no content');
+    return JSON.parse(atob(String(j.content).replace(/\s+/g, '')));
+  }
+  async function fetchDirect(url) {
+    const r = await fetch(url + (url.includes('?') ? '&' : '?') + '_=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error('http ' + r.status);
+    return r.json();
+  }
+  async function loadLatestBeacon() {
+    const tasks = [
+      fetchFromApi().catch(() => null),
+      fetchDirect('./beacon.json').catch(() => null),
+      fetchDirect('https://raw.githubusercontent.com/' + OWNER + '/' + REPO + '/main/beacon.json').catch(() => null),
+    ];
+    const list = (await Promise.all(tasks)).filter(x => x && x.ct && x.iv && x.salt);
+    if (!list.length) throw new Error('尚未读取到加密信标，请确认电脑已同步过一次固定入口');
+    list.sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0));
+    return list[0];
+  }
+
+  async function pingUrl(base) {
+    const ac = new AbortController();
+    const tm = setTimeout(() => ac.abort(), 4500);
+    try {
+      const r = await fetch(base.replace(/\/+$/, '') + '/api/ping?_=' + Date.now(), { mode: 'cors', cache: 'no-store', signal: ac.signal });
+      if (!r.ok) return false;
+      const j = await r.json();
+      return Boolean(j && j.ok);
+    } catch (_) {
+      return false;
+    } finally {
+      clearTimeout(tm);
+    }
+  }
+
+  let timer = 0, busy = false;
+  function askKey(msg) {
+    clearTimeout(timer);
+    $('dot').classList.add('err');
+    $('st').textContent = msg || '首次在此设备打开，请输入连接口令';
+    $('sub').textContent = '也可以在电脑派活面板点「手机工作台」扫一次永久入口二维码，口令会自动记住在这台手机上。';
+    $('key-box').hidden = false;
+  }
+
+  function renderLan(lanUrls) {
+    if (!Array.isArray(lanUrls) || !lanUrls.length) { $('lan-box').hidden = true; return; }
+    $('lan-btns').replaceChildren();
+    for (const u of lanUrls.slice(0, 3)) {
+      const a = document.createElement('a');
+      a.className = 'btn';
+      const target = u.replace(/\/+$/, '') + '/?t=' + encodeURIComponent(key) + (lane ? '&lane=' + encodeURIComponent(lane) : '');
+      a.href = target;
+      a.textContent = u.replace(/^https?:\/\//, '');
+      $('lan-btns').appendChild(a);
+    }
+    $('lan-box').hidden = false;
+  }
+
+  async function attempt() {
+    if (busy) return;
+    if (!key) { askKey(); return; }
+    busy = true;
+    clearTimeout(timer);
+    $('key-box').hidden = true;
+    $('dot').classList.remove('err');
+    try {
+      const beacon = await loadLatestBeacon();
+      let data;
+      try {
+        data = await decrypt(beacon, key);
+      } catch (_) {
+        busy = false;
+        askKey('口令不匹配（可能电脑端重置过口令），请重新输入或扫码');
+        return;
+      }
+      renderLan(data.lanUrls);
+      const timeStr = data.at ? new Date(data.at).toLocaleString('zh-CN', { hour12: false }) : '未知';
+      if (data.tunnelUrl) {
+        $('st').textContent = '正在连接电脑最新通道…';
+        $('sub').textContent = '最近信标时间：' + timeStr + ' · 确认在线后自动进入工作台';
+        if (await pingUrl(data.tunnelUrl)) {
+          $('st').textContent = '已连上电脑，正在进入工作台…';
+          const dest = data.tunnelUrl.replace(/\/+$/, '') + '/?t=' + encodeURIComponent(key) + (lane ? '&lane=' + encodeURIComponent(lane) : '');
+          location.replace(dest);
+          return;
+        }
+      }
+      $('st').textContent = '等待电脑重连上线中（每 4 秒自动检测）…';
+      $('sub').textContent = '上次电脑同步时间：' + timeStr + '。电脑重启后会自动启动桌宠与新通道，连上后将自动跳转，无需人工操作。';
+    } catch (err) {
+      $('st').textContent = '正在等待网络或信标同步（每 4 秒自动重试）…';
+      $('sub').textContent = err && err.message ? err.message : '连接暂不可用';
+    } finally {
+      busy = false;
+    }
+    timer = setTimeout(attempt, 4000);
+  }
+
+  $('retry').onclick = () => attempt();
+  $('chg').onclick = () => { $('key-in').value = ''; askKey('请输入新的手机连接口令'); $('key-in').focus(); };
+  $('key-save').onclick = () => {
+    const v = $('key-in').value.trim();
+    if (!v) return;
+    key = v;
+    put('waifu.portal.key', key);
+    attempt();
+  };
+  attempt();
+})();
+</script>
+</body>
+</html>
