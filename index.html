@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- waifu-portal-v5 -->
+<!-- waifu-portal-v6:9410e5b4e875 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -55,6 +55,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
 (() => {
   const OWNER = "bryan-bao";
   const REPO = "waifu-portal-19007d";
+  const SHELL_VER = "9410e5b4e875";
   const $ = id => document.getElementById(id);
   const get = k => { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } };
   const put = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
@@ -184,23 +185,45 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     return '(' + (function(base, tok, vSearch) {
       window.__WAIFU_BASE__ = String(base || '').replace(/\/+$/, '');
       if (vSearch !== null && vSearch !== undefined) window.__WAIFU_SEARCH__ = String(vSearch);
-      const rawFetch = window.fetch.bind(window);
-      window.__WAIFU_RAW_FETCH__ = rawFetch;
+      const rawFetch = window.__WAIFU_RAW_FETCH__ || (window.__WAIFU_RAW_FETCH__ = window.fetch.bind(window));
+      const withTokenQuery = (urlStr) => {
+        if (!tok || /[?&]t=/.test(urlStr)) return urlStr;
+        return urlStr + (urlStr.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(tok);
+      };
+      const hasExtraHeaders = (hdrs) => {
+        if (!hdrs) return false;
+        try {
+          const h = new window.Headers(hdrs);
+          for (const k of h.keys()) {
+            const lk = String(k || '').toLowerCase();
+            if (lk !== 'x-waifu-token' && lk !== 'content-type') return true;
+          }
+          return false;
+        } catch (_) { return false; }
+      };
       window.fetch = function(input, init) {
         if (typeof input === 'string') {
           const curBase = String(window.__WAIFU_BASE__ || '').replace(/\/+$/, '');
           const isRel = input.startsWith('/');
           const isCurBase = Boolean(curBase && input.startsWith(curBase + '/'));
           if (isRel || isCurBase) {
+            const method = String((init && init.method) || 'GET').toUpperCase();
+            const fullUrl = isRel ? (curBase + input) : input;
+            const extra = hasExtraHeaders(init && init.headers);
+            if ((method === 'GET' || method === 'HEAD') && !extra) {
+              return rawFetch(withTokenQuery(fullUrl), Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers: undefined }));
+            }
+            if (method === 'POST' && typeof (init && init.body) === 'string' && !extra) {
+              return rawFetch(withTokenQuery(fullUrl), Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers: { 'content-type': 'text/plain;charset=UTF-8' } }));
+            }
             const headers = new window.Headers((init && init.headers) || {});
             if (tok && !headers.has('x-waifu-token')) headers.set('x-waifu-token', tok);
-            const url = isRel ? (curBase + input) : input;
-            return rawFetch(url, Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers }));
+            return rawFetch(fullUrl, Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers }));
           }
         }
         return rawFetch(input, init);
       };
-      const RawES = window.EventSource;
+      const RawES = window.__WAIFU_RAW_ES__ || (window.__WAIFU_RAW_ES__ = window.EventSource);
       if (RawES) {
         const WrappedES = function(url, cfg) {
           let u = String(url || '');
@@ -230,45 +253,120 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     }
   }
 
-  async function fetchBundleOrFallback(curBase, page, fallbackPath, secret, rawFetch, timeoutMs = 15000) {
-    const base = curBase.replace(/\/+$/, '');
-    // 优先单次请求打包拉回整套 HTML + CSS + JS（18 次 5G 往返压成 1 次 gzip 请求，且彻底杜绝外部 <script src> / blob: 被微信 XWeb 拦截）
+  const shellMem = {};
+  const shellInFlight = {};
+  const SHELL_CACHE_NAME = 'waifu-shell-' + (SHELL_VER || 'v6');
+
+  function fetchWithAbort(url, opts, timeoutMs, parentSignal) {
+    const ac = new AbortController();
+    const onAbort = () => { try { ac.abort(); } catch (_) {} };
+    if (parentSignal) {
+      if (parentSignal.aborted) onAbort();
+      else parentSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    const tm = setTimeout(() => ac.abort(), timeoutMs);
+    return fetch(url, Object.assign({}, opts || {}, { signal: ac.signal }))
+      .finally(() => {
+        clearTimeout(tm);
+        if (parentSignal) parentSignal.removeEventListener('abort', onAbort);
+      });
+  }
+
+  async function fetchSameOriginShell(page, timeoutMs = 6000, parentSignal = null) {
+    if (shellMem[page]) return shellMem[page];
+    const rel = './shell-' + encodeURIComponent(page) + '.json' + (SHELL_VER ? '?v=' + encodeURIComponent(SHELL_VER) : '');
     try {
+      if (window.caches && typeof window.caches.open === 'function') {
+        const cache = await window.caches.open(SHELL_CACHE_NAME);
+        const hit = await cache.match(rel);
+        if (hit && hit.ok) {
+          const cj = await hit.json();
+          if (cj && cj.ok && cj.html) {
+            const out = { html: cj.html, assets: cj.assets || {} };
+            shellMem[page] = out;
+            return out;
+          }
+        }
+      }
+    } catch (_) {}
+
+    const r = await fetchWithAbort(rel, { cache: SHELL_VER ? 'force-cache' : 'no-cache' }, timeoutMs, parentSignal);
+    if (!r.ok) return null;
+    const text = await r.text();
+    const bj = JSON.parse(text);
+    if (!bj || !bj.ok || !bj.html) return null;
+    const out = { html: bj.html, assets: bj.assets || {} };
+    shellMem[page] = out;
+    try {
+      if (window.caches && typeof window.caches.open === 'function') {
+        const cache = await window.caches.open(SHELL_CACHE_NAME);
+        cache.put(rel, new Response(text, { headers: { 'content-type': 'application/json; charset=utf-8' } })).catch(() => {});
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  async function fetchShellBundle(page, curBase, fallbackPath, secret, rawFetch, timeoutMs = 16000, parentSignal = null) {
+    if (shellMem[page]) return shellMem[page];
+
+    // Tier 1: 同源 GitHub Pages 静态 UI 壳 + CacheStorage（国内 5G <0.3s 秒开，零隧道流量）
+    const existing = shellInFlight[page];
+    const sameOriginPromise = existing || (shellInFlight[page] = fetchSameOriginShell(page, 6000, parentSignal)
+      .catch(() => null)
+      .finally(() => { if (shellInFlight[page] === sameOriginPromise) delete shellInFlight[page]; }));
+    const fromStatic = await sameOriginPromise;
+    if (fromStatic) return fromStatic;
+
+    if (!curBase) throw new Error('暂未加载到静态工作台壳');
+    const base = curBase.replace(/\/+$/, '');
+    const doFetch = rawFetch || window.__WAIFU_RAW_FETCH__ || fetch;
+
+    // Tier 2: 单次 Simple-CORS 隧道打包请求（无 x-waifu-token 头，零 OPTIONS 预检；网络抖动自动重试 1 次）
+    let saw404 = false;
+    let lastErr = null;
+    for (let tryIdx = 0; tryIdx < 2; tryIdx++) {
+      if (parentSignal && parentSignal.aborted) throw new Error('aborted');
       const ac = new AbortController();
+      const onAbort = () => { try { ac.abort(); } catch (_) {} };
+      if (parentSignal) parentSignal.addEventListener('abort', onAbort, { once: true });
       const tm = setTimeout(() => ac.abort(), timeoutMs);
       try {
-        const br = await rawFetch(base + '/api/frame-bundle?page=' + encodeURIComponent(page) + '&_=' + Date.now(), {
-          mode: 'cors',
-          credentials: 'omit',
-          cache: 'no-store',
-          headers: { 'x-waifu-token': secret },
-          signal: ac.signal,
-        });
+        const bUrl = base + '/api/frame-bundle?page=' + encodeURIComponent(page) + '&t=' + encodeURIComponent(secret) + '&_=' + Date.now();
+        const br = await doFetch(bUrl, { mode: 'cors', credentials: 'omit', cache: 'no-store', signal: ac.signal });
         if (br.ok) {
           const bj = await br.json();
-          if (bj && bj.ok && bj.html) return { html: bj.html, assets: bj.assets || {} };
+          if (bj && bj.ok && bj.html) {
+            const out = { html: bj.html, assets: bj.assets || {} };
+            shellMem[page] = out;
+            return out;
+          }
+          lastErr = new Error('工作台数据包格式异常');
+        } else if (br.status === 404) {
+          saw404 = true;
+          break;
+        } else {
+          lastErr = new Error('HTTP ' + br.status);
         }
+      } catch (err) {
+        lastErr = err;
       } finally {
         clearTimeout(tm);
+        if (parentSignal) parentSignal.removeEventListener('abort', onAbort);
       }
-    } catch (_) { /* 兼容尚未升级 /api/frame-bundle 的旧进程：回退并行拉取文本注入 */ }
-
-    const ac2 = new AbortController();
-    const tm2 = setTimeout(() => ac2.abort(), timeoutMs);
-    let html = '';
-    try {
-      const hr = await rawFetch(base + fallbackPath, {
-        mode: 'cors',
-        credentials: 'omit',
-        cache: 'no-store',
-        headers: { 'x-waifu-token': secret },
-        signal: ac2.signal,
-      });
-      if (!hr.ok) throw new Error('HTTP ' + hr.status);
-      html = await hr.text();
-    } finally {
-      clearTimeout(tm2);
+      if (tryIdx === 0 && !saw404 && !(parentSignal && parentSignal.aborted)) {
+        await new Promise(r => setTimeout(r, 700));
+      }
     }
+
+    // 仅在服务端明确返回 404（极旧进程尚未提供 /api/frame-bundle）时才回退多文件拉取，超时绝不雪崩打满隧道
+    if (!saw404) {
+      throw lastErr || new Error('加载工作台界面超时');
+    }
+
+    const fbPath = fallbackPath + (fallbackPath.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(secret);
+    const hr = await fetchWithAbort(base + fbPath, { mode: 'cors', credentials: 'omit', cache: 'no-store' }, timeoutMs, parentSignal);
+    if (!hr.ok) throw new Error('HTTP ' + hr.status);
+    const html = await hr.text();
     const qIdx = fallbackPath.indexOf('?');
     const pathname = qIdx >= 0 ? fallbackPath.slice(0, qIdx) : fallbackPath;
     const tmpDoc = new DOMParser().parseFromString(html, 'text/html');
@@ -283,16 +381,13 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     }
     const assets = {};
     await Promise.all([...needPaths].map(async p => {
-      const ar = await rawFetch(base + p, {
-        mode: 'cors',
-        credentials: 'omit',
-        cache: 'no-store',
-        headers: { 'x-waifu-token': secret },
-      });
+      const ar = await fetchWithAbort(base + p + '?t=' + encodeURIComponent(secret), { mode: 'cors', credentials: 'omit', cache: 'no-store' }, timeoutMs, parentSignal);
       if (!ar.ok) throw new Error('加载组件失败 ' + p + ' (HTTP ' + ar.status + ')');
       assets[p] = await ar.text();
     }));
-    return { html, assets };
+    const out = { html, assets };
+    shellMem[page] = out;
+    return out;
   }
 
   function createCleanWorkFrame(oldFrame) {
@@ -308,10 +403,11 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
   let lastFrameRelUrl = '';
   let frameMountSeq = 0;
 
-  async function mountWorkbenchInPlace(tunnelBase, secret, initLane) {
+  async function mountWorkbenchInPlace(tunnelBase, secret, initLane, parentSignal = null) {
     if (mountedInPlace) return true;
     const base = tunnelBase.replace(/\/+$/, '');
-    const bundle = await fetchBundleOrFallback(base, 'home', '/', secret, fetch, 12000);
+    const bundle = await fetchShellBundle('home', base, '/', secret, fetch, 16000, parentSignal);
+    if (parentSignal && parentSignal.aborted) throw new Error('aborted');
     const homeHtml = bundle.html;
     if (!homeHtml || !homeHtml.includes('mobile-home.js')) {
       throw new Error('未获取到有效工作台页面');
@@ -323,7 +419,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     put('waifu.portal.url', location.origin + location.pathname);
     if (initLane) put('waifu.mobile-lane', initLane);
 
-    // 1. 在顶层 window 安装跨域 API / SSE 透明桥接与零 blob: / 零外链同源子帧挂载器
+    // 1. 在顶层 window 安装幂等 Simple-CORS API / SSE 透明桥接与零 blob: / 零外链同源子帧挂载器
     (new Function(bridgeInitSource(base, secret, initLane ? ('?lane=' + encodeURIComponent(initLane)) : '')))();
 
     window.__WAIFU_SET_BASE__ = nextBase => {
@@ -366,7 +462,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
 
       let fb;
       try {
-        fb = await fetchBundleOrFallback(curBase, pageKind, pathname + vSearch, secret, rawFetch, 18000);
+        fb = await fetchShellBundle(pageKind, curBase, pathname + vSearch, secret, rawFetch, 18000, null);
       } catch (err) {
         if (myMount === frameMountSeq && frame.contentDocument?.body) {
           frame.contentDocument.body.textContent = '会话界面加载未完成（' + (err && err.message ? err.message : '网络波动') + '），请点右上角 ↻ 重试';
@@ -431,13 +527,6 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
 
     // 2. 解析并原地替换顶层 DOM（全部 CSS/JS 均走内联文本注入，不发任何 *.trycloudflare.com 外链标签）
     const doc = new DOMParser().parseFromString(homeHtml, 'text/html');
-    mountedInPlace = true;
-    clearTimeout(timer);
-    if (doc.documentElement.dataset.theme) {
-      document.documentElement.dataset.theme = doc.documentElement.dataset.theme;
-    }
-    document.title = doc.title || 'WaifuCode · 手机工作台';
-
     const homeCss = [];
     for (const node of [...doc.head.children]) {
       const tag = node.tagName.toLowerCase();
@@ -460,6 +549,13 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
       sc.remove();
     }
 
+    if (parentSignal && parentSignal.aborted) throw new Error('aborted');
+    clearTimeout(timer);
+    if (doc.documentElement.dataset.theme) {
+      document.documentElement.dataset.theme = doc.documentElement.dataset.theme;
+    }
+    document.title = doc.title || 'WaifuCode · 手机工作台';
+
     for (const css of homeCss) {
       const s = document.createElement('style');
       s.textContent = css;
@@ -475,6 +571,12 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
       s.textContent = code;
       document.body.appendChild(s);
     }
+    mountedInPlace = true;
+
+    // 静默预热完整会话外壳，点进任务对话或新建会话 <100ms 秒开
+    setTimeout(() => {
+      fetchShellBundle('work', window.__WAIFU_BASE__, '/work', secret, window.__WAIFU_RAW_FETCH__ || fetch, 16000, null).catch(() => {});
+    }, 250);
     return true;
   }
 
@@ -507,6 +609,8 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
     $('dot').classList.remove('err');
     if (manual) $('st').textContent = '正在重新读取最新加密通道…';
     try {
+      // 并行预热同源静态 UI 壳，解密信标后零 ping 往返直接秒开工作台
+      fetchSameOriginShell('home', 6000, ac.signal).catch(() => {});
       let beacon = await loadLatestBeacon(false);
       if (mySeq !== runSeq) return;
       let data;
@@ -523,42 +627,19 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
         const dest = renderDirectBtn(data.tunnelUrl);
         $('st').textContent = '已读取到通道，正在进入手机工作台…';
         $('sub').textContent = '最近同步：' + timeStr + ' · 同域安全直连（微信内可直接打开，不跳转外部临时域名）';
-        if (await pingUrl(data.tunnelUrl, ac.signal)) {
+        try {
+          await mountWorkbenchInPlace(data.tunnelUrl, key, lane, ac.signal);
+          return;
+        } catch (mountErr) {
           if (mySeq !== runSeq) return;
-          $('st').textContent = '已连上电脑，正在加载工作台界面…';
-          try {
-            await mountWorkbenchInPlace(data.tunnelUrl, key, lane);
+          if (!/MicroMessenger/i.test(navigator.userAgent || '')) {
+            location.replace(dest);
             return;
-          } catch (mountErr) {
-            if (!/MicroMessenger/i.test(navigator.userAgent || '')) {
-              location.replace(dest);
-              return;
-            }
-            $('st').textContent = '正在重试加载工作台组件…';
-            $('sub').textContent = mountErr && mountErr.message ? mountErr.message : '组件加载超时';
           }
-        }
-        // 若 Pages CDN 缓存了上一版旧隧道（探活不通），补试一次 API 强刷最新信标
-        const fresh = await loadLatestBeacon(true).catch(() => null);
-        if (mySeq !== runSeq) return;
-        if (fresh && Number(fresh.seq) > Number(beacon.seq)) {
-          const freshData = await decrypt(fresh, key).catch(() => null);
-          if (freshData && freshData.tunnelUrl && freshData.tunnelUrl !== data.tunnelUrl) {
-            const dest2 = renderDirectBtn(freshData.tunnelUrl);
-            if (await pingUrl(freshData.tunnelUrl, ac.signal)) {
-              if (mySeq !== runSeq) return;
-              $('st').textContent = '已连上电脑新通道，正在加载工作台界面…';
-              try {
-                await mountWorkbenchInPlace(freshData.tunnelUrl, key, lane);
-                return;
-              } catch (_) {
-                if (!/MicroMessenger/i.test(navigator.userAgent || '')) {
-                  location.replace(dest2);
-                  return;
-                }
-              }
-            }
-          }
+          // 仅当静态壳与隧道打包都失败时才显示具体失败原因，且绝不被通用等待文案覆盖
+          $('st').textContent = '工作台界面加载重试中（每 4 秒自动重连）…';
+          $('sub').textContent = mountErr && mountErr.message ? mountErr.message : '网络波动';
+          return;
         }
       } else {
         $('go-box').hidden = true;
