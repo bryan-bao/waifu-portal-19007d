@@ -1,0 +1,9 @@
+{
+  "name": "小依 · 远程工作台",
+  "short_name": "小依远程",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0d0f16",
+  "theme_color": "#0d0f16"
+}
