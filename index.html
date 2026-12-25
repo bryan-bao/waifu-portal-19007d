@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- waifu-portal-v2 -->
+<!-- waifu-portal-v3 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -169,9 +169,197 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
   function renderDirectBtn(tunnelUrl) {
     if (!tunnelUrl) { $('go-box').hidden = true; return ''; }
     const dest = tunnelUrl.replace(/\/+$/, '') + '/?t=' + encodeURIComponent(key) + (lane ? '&lane=' + encodeURIComponent(lane) : '');
+    if (/MicroMessenger/i.test(navigator.userAgent || '')) {
+      // 微信内置浏览器拦截 *.trycloudflare.com 顶层跳转，严禁展示直接跳 trycloudflare 的外链，一律走同域原地挂载
+      $('go-box').hidden = true;
+      return dest;
+    }
     $('go-direct').href = dest;
     $('go-box').hidden = false;
     return dest;
+  }
+
+  // 在当前 github.io 页面原地无跳转挂载完整手机工作台（彻底绕开微信内置浏览器对 *.trycloudflare.com 的外链拦截）
+  function bridgeInitSource(baseUrl, secret, virtualSearch) {
+    return '(' + (function(base, tok, vSearch) {
+      window.__WAIFU_BASE__ = String(base || '').replace(/\/+$/, '');
+      if (vSearch !== null && vSearch !== undefined) window.__WAIFU_SEARCH__ = String(vSearch);
+      const rawFetch = window.fetch.bind(window);
+      window.__WAIFU_RAW_FETCH__ = rawFetch;
+      window.fetch = function(input, init) {
+        if (typeof input === 'string' && input.startsWith('/')) {
+          const headers = new window.Headers((init && init.headers) || {});
+          if (tok && !headers.has('x-waifu-token')) headers.set('x-waifu-token', tok);
+          return rawFetch(window.__WAIFU_BASE__ + input, Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers }));
+        }
+        return rawFetch(input, init);
+      };
+      const RawES = window.EventSource;
+      if (RawES) {
+        const WrappedES = function(url, cfg) {
+          let u = String(url || '');
+          if (u.startsWith('/')) {
+            if (tok && !/[?&]t=/.test(u)) u += (u.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(tok);
+            u = window.__WAIFU_BASE__ + u;
+          }
+          return new RawES(u, cfg);
+        };
+        WrappedES.prototype = RawES.prototype;
+        window.EventSource = WrappedES;
+      }
+    }).toString() + ')(' + JSON.stringify(baseUrl) + ',' + JSON.stringify(secret) + ',' + JSON.stringify(virtualSearch) + ');';
+  }
+
+  function resolveAssetUrl(rawAttr, baseOrigin, pagePath, secret) {
+    const s = String(rawAttr || '').trim();
+    if (!s || /^(data:|blob:|javascript:|mailto:|#)/i.test(s)) return s;
+    try {
+      const u = new URL(s, baseOrigin.replace(/\/+$/, '') + (pagePath.startsWith('/') ? pagePath : '/' + pagePath));
+      if (u.origin === new URL(baseOrigin).origin && secret && !u.searchParams.has('t')) {
+        u.searchParams.set('t', secret);
+      }
+      return u.toString();
+    } catch (_) {
+      return s;
+    }
+  }
+
+  let mountedInPlace = false;
+  let frameBlobUrl = '';
+  let lastFrameRelUrl = '';
+
+  async function mountWorkbenchInPlace(tunnelBase, secret, initLane) {
+    if (mountedInPlace) return true;
+    const base = tunnelBase.replace(/\/+$/, '');
+    const ac = new AbortController();
+    const tm = setTimeout(() => ac.abort(), 9000);
+    let homeHtml = '';
+    try {
+      const r = await fetch(base + '/', {
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { 'x-waifu-token': secret },
+        signal: ac.signal,
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      homeHtml = await r.text();
+    } finally {
+      clearTimeout(tm);
+    }
+    if (!homeHtml || !homeHtml.includes('mobile-home.js')) {
+      throw new Error('未获取到有效工作台页面');
+    }
+
+    put('waifu.token', secret);
+    put('waifu.portal.owner', OWNER);
+    put('waifu.portal.repo', REPO);
+    put('waifu.portal.url', location.origin + location.pathname);
+    if (initLane) put('waifu.mobile-lane', initLane);
+
+    // 1. 在顶层 window 安装跨域 API / SSE 透明桥接与子会话同源 Blob 挂载器
+    (new Function(bridgeInitSource(base, secret, initLane ? ('?lane=' + encodeURIComponent(initLane)) : '')))();
+
+    window.__WAIFU_SET_BASE__ = nextBase => {
+      const clean = String(nextBase || '').replace(/\/+$/, '');
+      window.__WAIFU_BASE__ = clean;
+      try {
+        const fw = document.getElementById('work-frame')?.contentWindow;
+        if (fw) {
+          fw.__WAIFU_BASE__ = clean;
+          fw.waifu?.mobileSync?.(true);
+        }
+      } catch (_) {}
+    };
+
+    window.__WAIFU_MOUNT_FRAME__ = async (iframeEl, relUrl) => {
+      lastFrameRelUrl = relUrl;
+      const curBase = window.__WAIFU_BASE__;
+      const rawFetch = window.__WAIFU_RAW_FETCH__ || fetch;
+      const qIdx = relUrl.indexOf('?');
+      const pathname = qIdx >= 0 ? relUrl.slice(0, qIdx) : relUrl;
+      const vSearch = qIdx >= 0 ? relUrl.slice(qIdx) : '';
+      const r = await rawFetch(curBase + pathname + vSearch, {
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { 'x-waifu-token': secret },
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const htmlText = await r.text();
+      const doc = new DOMParser().parseFromString(htmlText, 'text/html');
+      for (const link of [...doc.querySelectorAll('link[href]')]) {
+        const rel = (link.getAttribute('rel') || '').toLowerCase();
+        if (rel === 'manifest' || rel === 'apple-touch-icon') { link.remove(); continue; }
+        link.setAttribute('href', resolveAssetUrl(link.getAttribute('href'), curBase, pathname, secret));
+      }
+      for (const sc of [...doc.querySelectorAll('script[src]')]) {
+        sc.setAttribute('src', resolveAssetUrl(sc.getAttribute('src'), curBase, pathname, secret));
+      }
+      const inject = doc.createElement('script');
+      inject.textContent = bridgeInitSource(curBase, secret, vSearch);
+      doc.head.insertBefore(inject, doc.head.firstChild);
+      const blob = new Blob(['<!DOCTYPE html>\n' + doc.documentElement.outerHTML], { type: 'text/html;charset=utf-8' });
+      const prevBlob = frameBlobUrl;
+      frameBlobUrl = URL.createObjectURL(blob);
+      iframeEl.src = frameBlobUrl;
+      if (prevBlob) setTimeout(() => { try { URL.revokeObjectURL(prevBlob); } catch (_) {} }, 5000);
+    };
+
+    window.__WAIFU_RELOAD_FRAME__ = async (iframeEl) => {
+      if (lastFrameRelUrl) await window.__WAIFU_MOUNT_FRAME__(iframeEl, lastFrameRelUrl);
+    };
+
+    // 2. 解析并原地替换顶层 DOM（不跳转域名，微信全程停留在 github.io 白名单域名内）
+    const doc = new DOMParser().parseFromString(homeHtml, 'text/html');
+    mountedInPlace = true;
+    clearTimeout(timer);
+    if (doc.documentElement.dataset.theme) {
+      document.documentElement.dataset.theme = doc.documentElement.dataset.theme;
+    }
+    document.title = doc.title || 'WaifuCode · 手机工作台';
+
+    const styleLoads = [];
+    for (const link of [...doc.head.querySelectorAll('link[rel="stylesheet"][href]')]) {
+      const l = document.createElement('link');
+      l.rel = 'stylesheet';
+      l.href = resolveAssetUrl(link.getAttribute('href'), base, '/', secret);
+      styleLoads.push(new Promise(res => { l.onload = res; l.onerror = res; setTimeout(res, 2500); }));
+      document.head.appendChild(l);
+    }
+    for (const st of [...doc.head.querySelectorAll('style')]) {
+      const s = document.createElement('style');
+      s.textContent = st.textContent;
+      document.head.appendChild(s);
+    }
+    await Promise.all(styleLoads);
+
+    // 移除门户过渡页自己的旧内联样式，挂载真实手机工作台 DOM
+    for (const oldSt of [...document.head.querySelectorAll('style')]) {
+      if (oldSt.textContent.includes('.dot.err{background:var(--bad)')) oldSt.remove();
+    }
+    document.body.innerHTML = doc.body.innerHTML;
+
+    const allScripts = [...doc.head.querySelectorAll('script'), ...doc.body.querySelectorAll('script')];
+    // body.innerHTML 里的 script 标签不会自动执行，先清掉占位标签再按顺序动态加载执行
+    for (const dead of [...document.body.querySelectorAll('script')]) dead.remove();
+    for (const sc of allScripts) {
+      const rawSrc = sc.getAttribute('src');
+      if (rawSrc) {
+        const s = document.createElement('script');
+        s.src = resolveAssetUrl(rawSrc, base, '/', secret);
+        await new Promise((res, rej) => {
+          s.onload = res;
+          s.onerror = () => rej(new Error('脚本加载失败: ' + rawSrc));
+          document.body.appendChild(s);
+        });
+      } else if (sc.textContent && sc.textContent.trim()) {
+        const s = document.createElement('script');
+        s.textContent = sc.textContent;
+        document.body.appendChild(s);
+      }
+    }
+    return true;
   }
 
   function renderLan(lanUrls) {
@@ -216,13 +404,22 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
       const timeStr = data.at ? new Date(data.at).toLocaleString('zh-CN', { hour12: false }) : '未知';
       if (data.tunnelUrl) {
         const dest = renderDirectBtn(data.tunnelUrl);
-        $('st').textContent = '已读取到通道，正在确认电脑在线…';
-        $('sub').textContent = '最近同步：' + timeStr + ' · 自动探通即跳转，也可直接点下方按钮进入';
+        $('st').textContent = '已读取到通道，正在进入手机工作台…';
+        $('sub').textContent = '最近同步：' + timeStr + ' · 同域安全直连（微信内可直接打开，不跳转外部临时域名）';
         if (await pingUrl(data.tunnelUrl, ac.signal)) {
           if (mySeq !== runSeq) return;
-          $('st').textContent = '已连上电脑，正在进入工作台…';
-          location.replace(dest);
-          return;
+          $('st').textContent = '已连上电脑，正在加载工作台界面…';
+          try {
+            await mountWorkbenchInPlace(data.tunnelUrl, key, lane);
+            return;
+          } catch (mountErr) {
+            if (!/MicroMessenger/i.test(navigator.userAgent || '')) {
+              location.replace(dest);
+              return;
+            }
+            $('st').textContent = '正在重试加载工作台组件…';
+            $('sub').textContent = mountErr && mountErr.message ? mountErr.message : '组件加载超时';
+          }
         }
         // 若 Pages CDN 缓存了上一版旧隧道（探活不通），补试一次 API 强刷最新信标
         const fresh = await loadLatestBeacon(true).catch(() => null);
@@ -233,9 +430,16 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
             const dest2 = renderDirectBtn(freshData.tunnelUrl);
             if (await pingUrl(freshData.tunnelUrl, ac.signal)) {
               if (mySeq !== runSeq) return;
-              $('st').textContent = '已连上电脑新通道，正在进入工作台…';
-              location.replace(dest2);
-              return;
+              $('st').textContent = '已连上电脑新通道，正在加载工作台界面…';
+              try {
+                await mountWorkbenchInPlace(freshData.tunnelUrl, key, lane);
+                return;
+              } catch (_) {
+                if (!/MicroMessenger/i.test(navigator.userAgent || '')) {
+                  location.replace(dest2);
+                  return;
+                }
+              }
             }
           }
         }
