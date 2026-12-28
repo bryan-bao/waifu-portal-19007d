@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- waifu-portal-v6:192a07b7a1fc -->
+<!-- waifu-portal-v7:5f97c9d68c7a -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -55,7 +55,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
 (() => {
   const OWNER = "bryan-bao";
   const REPO = "waifu-portal-19007d";
-  const SHELL_VER = "192a07b7a1fc";
+  const SHELL_VER = "5f97c9d68c7a";
   const $ = id => document.getElementById(id);
   const get = k => { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } };
   const put = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
@@ -215,6 +215,9 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
             }
             if (method === 'POST' && typeof (init && init.body) === 'string' && !extra) {
               return rawFetch(withTokenQuery(fullUrl), Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers: { 'content-type': 'text/plain;charset=UTF-8' } }));
+            }
+            if (method === 'POST' && init && init.body && typeof init.body === 'object' && typeof init.body.arrayBuffer === 'function' && !extra) {
+              return rawFetch(withTokenQuery(fullUrl), Object.assign({}, init || {}, { mode: 'cors', credentials: 'omit', headers: { 'content-type': 'text/plain' } }));
             }
             const headers = new window.Headers((init && init.headers) || {});
             if (tok && !headers.has('x-waifu-token')) headers.set('x-waifu-token', tok);
@@ -440,6 +443,60 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
       frameMountSeq += 1;
       createCleanWorkFrame(iframeEl || document.getElementById('work-frame'));
     };
+
+    window.__WAIFU_PICK_FILES__ = (opts) => new Promise((resolve) => {
+      const o = opts || {};
+      let input = window.__WAIFU_FILE_INPUT__;
+      if (!input || !input.isConnected) {
+        input = document.createElement('input');
+        input.type = 'file';
+        input.setAttribute('aria-hidden', 'true');
+        input.tabIndex = -1;
+        input.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+        document.body.appendChild(input);
+        window.__WAIFU_FILE_INPUT__ = input;
+      }
+      input.multiple = o.multiple !== false;
+      if (o.kind === 'image') input.setAttribute('accept', 'image/*');
+      else input.removeAttribute('accept');
+      input.value = '';
+
+      let settled = false;
+      let focusTimer = 0;
+      let armed = false;
+      const cleanup = () => {
+        clearTimeout(focusTimer);
+        input.onchange = null;
+        input.oncancel = null;
+        window.removeEventListener('focus', onReturn);
+        document.removeEventListener('visibilitychange', onVis);
+      };
+      const done = (files) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(Array.isArray(files) ? files : []);
+      };
+      const scheduleReturnCheck = () => {
+        if (!armed || settled) return;
+        clearTimeout(focusTimer);
+        focusTimer = setTimeout(() => {
+          if (!settled) done(Array.from(input.files || []));
+        }, 900);
+      };
+      const onReturn = () => scheduleReturnCheck();
+      const onVis = () => { if (!document.hidden) scheduleReturnCheck(); };
+      input.onchange = () => done(Array.from(input.files || []));
+      input.oncancel = () => done([]);
+      window.addEventListener('focus', onReturn);
+      document.addEventListener('visibilitychange', onVis);
+      try {
+        input.click();
+        setTimeout(() => { armed = true; }, 120);
+      } catch (_) {
+        done([]);
+      }
+    });
 
     window.__WAIFU_MOUNT_FRAME__ = async (iframeEl, relUrl) => {
       const myMount = ++frameMountSeq;
