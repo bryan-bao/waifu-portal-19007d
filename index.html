@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- waifu-portal-v7:5f97c9d68c7a -->
+<!-- waifu-portal-v8:6a2d0f86bb20 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -55,7 +55,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
 (() => {
   const OWNER = "bryan-bao";
   const REPO = "waifu-portal-19007d";
-  const SHELL_VER = "5f97c9d68c7a";
+  const SHELL_VER = "6a2d0f86bb20";
   const $ = id => document.getElementById(id);
   const get = k => { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } };
   const put = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
@@ -310,15 +310,20 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
   }
 
   async function fetchShellBundle(page, curBase, fallbackPath, secret, rawFetch, timeoutMs = 16000, parentSignal = null) {
-    if (shellMem[page]) return shellMem[page];
+    const remoteVer = String(window.__WAIFU_REMOTE_SHELL_VER__ || '');
+    const needFresh = Boolean(remoteVer && SHELL_VER && remoteVer !== SHELL_VER);
+    if (shellMem[page] && (!needFresh || shellMem[page].ver === remoteVer)) return shellMem[page];
 
     // Tier 1: 同源 GitHub Pages 静态 UI 壳 + CacheStorage（国内 5G <0.3s 秒开，零隧道流量）
-    const existing = shellInFlight[page];
-    const sameOriginPromise = existing || (shellInFlight[page] = fetchSameOriginShell(page, 6000, parentSignal)
-      .catch(() => null)
-      .finally(() => { if (shellInFlight[page] === sameOriginPromise) delete shellInFlight[page]; }));
-    const fromStatic = await sameOriginPromise;
-    if (fromStatic) return fromStatic;
+    // 当信标声明了比当前 CDN 壳更新的 shellVer 时，自动跳过旧静态壳直接从隧道热拉新版
+    if (!needFresh) {
+      const existing = shellInFlight[page];
+      const sameOriginPromise = existing || (shellInFlight[page] = fetchSameOriginShell(page, 6000, parentSignal)
+        .catch(() => null)
+        .finally(() => { if (shellInFlight[page] === sameOriginPromise) delete shellInFlight[page]; }));
+      const fromStatic = await sameOriginPromise;
+      if (fromStatic) return fromStatic;
+    }
 
     if (!curBase) throw new Error('暂未加载到静态工作台壳');
     const base = curBase.replace(/\/+$/, '');
@@ -339,7 +344,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
         if (br.ok) {
           const bj = await br.json();
           if (bj && bj.ok && bj.html) {
-            const out = { html: bj.html, assets: bj.assets || {} };
+            const out = { html: bj.html, assets: bj.assets || {}, ver: remoteVer || bj.ver || '' };
             shellMem[page] = out;
             return out;
           }
@@ -679,6 +684,7 @@ button.primary,a.btn.primary{background:var(--acc);color:var(--bg);border-color:
         return;
       }
       renderLan(data.lanUrls);
+      if (data.shellVer) window.__WAIFU_REMOTE_SHELL_VER__ = String(data.shellVer);
       const timeStr = data.at ? new Date(data.at).toLocaleString('zh-CN', { hour12: false }) : '未知';
       if (data.tunnelUrl) {
         const dest = renderDirectBtn(data.tunnelUrl);
